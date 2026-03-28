@@ -1,0 +1,394 @@
+MOBILE PORTABILITY SCANNER — BUILD PLAN
+
+Overview
+
+This document defines the build plan for a web application that lets developers search for a game (by name, repo, or upload) and receive a quantified "portability to mobile" assessment expressed on a difficulty meter. The system combines automated static analysis, engine-specific heuristics, and an optional guided questionnaire to estimate how difficult it would be to port or adapt the game to mobile platforms (Android/iOS).
+
+Goals
+
+- Provide an objective, explainable portability difficulty score (0-100) and a simplified label (Easy / Moderate / Hard).
+- Give an actionable breakdown (per-criterion scores) and prioritized remediation suggestions to reduce porting effort.
+- Support both repository analysis (Git URL) and artifact uploads (builds/assets) plus manual questionnaire fallback.
+- Detect common engines (Unity, Unreal, Godot, custom C++/C#, etc.) and apply engine-specific heuristics.
+- Expose results via a web UI and REST API; generate downloadable reports.
+
+Primary User Stories
+
+- As a developer, I can search for a game and see a portability difficulty score and detailed breakdown.
+- As a developer, I can submit my repo URL or upload a build to get an analysis report.
+- As an engineering lead, I can see which subsystems will require the most work to port to mobile.
+
+MVP Features
+
+1. Search UI and result list.
+2. Submit-by-URL analysis (public GitHub repos) + manual questionnaire mode.
+3. Automatic engine detection (Unity, Unreal, Godot, custom) and a basic static analysis pass.
+4. Scoring engine that outputs: overall difficulty (0-100), categorical label, and per-criterion breakdown.
+5. Game detail page showing radar chart, recommendations, and downloadable PDF report.
+6. Simple backend API and job queue for analyses.
+
+Evaluation Model
+
+- Score range: 0 (very easy to port) → 100 (very difficult to port).
+- Output: numeric score, label mapping (0-33 Easy, 34-66 Moderate, 67-100 Hard), and a list of contributors with weights.
+
+Scoring approach
+
+- Define a fixed set of criteria with weights summing to 100.
+- Each criterion is assessed by detectors; detectors yield normalized scores in [0,1] where 0 = easy/compatible and 1 = very difficult.
+- Weighted sum: overall_score = round(100 * sum(weight_i * detector_score_i)).
+
+Suggested criteria & weights (default MVP configuration)
+
+- Engine compatibility & version (15%) — how mobile-friendly the engine and version are.
+- Native / platform-specific code usage (20%) — presence of native plugins, Win32/DirectX APIs, platform-specific DLLs.
+- Rendering & shaders complexity (15%) — usage of desktop-only shaders, HDRP, compute shaders, VR/AR features.
+- Input & UI model (10%) — reliance on keyboard/mouse-only interactions or controller-only systems.
+- Asset size & streaming (10%) — large textures/models, lack of LOD/Mipmaps, missing asset streaming.
+- Multithreading & native libraries (8%) — threading model reliant on platform-specific libs or engine internals.
+- Networking & backends (7%) — dependencies on server protocols that are problematic on mobile.
+- Build system & packaging (5%) — ease of building mobile packages (gradle/xcode configs, export scripts).
+- Scripting & dependencies (5%) — scripting language portability (Lua/GDScript vs native), third-party SDKs.
+- Platform services & DRM (5%) — use of platform-only store APIs, DRM or anti-cheat that blocks porting.
+
+Detector examples (MVP)
+
+- Engine detection: look for ProjectSettings/manifest files, .uproject, project.godot, assembly/asmdef, package.json for web builds.
+- Native modules: scan for .so/.dll/.dylib, Plugins/ folder in Unity, thirdparty/ or external/ in C++.
+- Shader types: search for .shader/.hlsl/.usf and HDRP/URP references (Unity), Material nodes using GPU-specific features (Unreal).
+- API usage: detect DirectX API calls, Win32-specific headers, syscalls, POSIX-only code paths.
+- Input: presence of Input.GetKey/GetMouse only, or modern Input System usage and gamepad-only bindings.
+- Asset size: aggregate size of asset folders, count of textures > 2K, presence of uncompressed textures.
+- Build configs: presence of AndroidManifest.xml, gradle files, Xcode project files, packaging scripts.
+
+Analysis Modes
+
+- Automated static scan (source): clone repo, run detectors against repo tree, compute score.
+- Binary/asset scan: inspect uploaded builds or exported packages for platform-specific binaries and size.
+- Guided questionnaire: show developer 10–20 prompts to collect missing info (e.g., uses native plugins?) and combine that with analyzer results.
+- Hybrid: run automated scan then ask targeted follow-up questions for low-confidence detectors.
+
+Detectors confidence & fallback
+
+- Each detector returns {score, confidence, evidence-snippet}.
+- If confidence < threshold, request manual confirmation via questionnaire.
+
+Algorithm pseudocode (high-level)
+
+1. intake(input)
+   - If URL: clone minimal shallow copy.
+   - If upload: unpack files to worker volume.
+   - If manual: present questionnaire.
+2. detect_engine()
+3. run_detectors_for_engine()
+4. normalize_and_weight()
+5. compute_overall_score()
+6. generate_report() — includes evidence and remediation suggestions.
+
+Example remediation suggestions (auto-generated)
+
+- If native plugins present: "Replace or reimplement native plugin with cross-platform alternative or move to a server-side service."
+- If HDRP shaders used: "Target URP or GLES2/3 compatible shaders; reduce shader complexity and remove compute shaders."
+- If large textures: "Add texture compression and mipmaps; implement streaming and LODs."
+
+Data model (simplified)
+
+Game {
+  id
+  name
+  source (repo url | upload id | manual)
+  detected_engine
+  detectors: [{name, score, confidence, evidence}]
+  weights: {criterion: weight}
+  overall_score
+  label (Easy/Moderate/Hard)
+  suggestions: [text]
+  created_at
+}
+
+API Endpoints (MVP)
+
+- POST /api/analyze — body: {repo_url | upload_id | questionnaire_answers}, returns job id.
+- GET /api/analysis/{jobId} — returns status, partial results, and final report.
+- GET /api/games?q= — search games.
+- GET /api/games/{id} — game detail and breakdown.
+- POST /api/auth (OAuth/GitHub) — optional for private repo access.
+
+Frontend (UX)
+
+- Home / Search: simple search bar, filters (engine, label).
+- Result list: game tiles with name, short summary, difficulty meter (color-coded), primary reasons.
+- Game detail: overall score, interactive radar chart for criteria, evidence snippets, prioritized suggestions, download report button.
+- Submit page: repo URL input, GitHub OAuth flow for private repos, or upload bundle button.
+
+Suggested tech stack (MVP)
+
+- Frontend: React + TypeScript + Next.js (or Vite + React) + Tailwind CSS; charting with Chart.js or Recharts.
+- Backend: Node.js + TypeScript + Fastify/Express OR Python + FastAPI.
+- Worker/analysis: Dockerized worker pool (Bull / RabbitMQ / Redis queue) that runs analyzers in isolated containers.
+- DB: PostgreSQL for metadata; object storage (S3 or local) for uploads.
+- Search: Postgres full-text for MVP; add ElasticSearch later if needed.
+- CI/CD: GitHub Actions for build/tests; Docker for deployments.
+
+Engine-specific considerations (summary)
+
+Unity
+- Look for `ProjectSettings`, `Assets/Plugins`, `*.asmdef`, `Packages/`.
+- Check if URP vs HDRP: HDRP increases difficulty heavily for mobile.
+- Detect use of native plugins (.so/.dll), compute shaders, heavy post-processing stacks, VR/AR packages.
+- Check script backend: IL2CPP is better for mobile than Mono in some contexts.
+
+Unreal
+- Look for `.uproject`, `Source/`, heavy use of C++ modules, custom engine modules.
+- Detect advanced material features, cinematic workflows, very high poly meshes, and dependency on desktop-only physics or plugin SDKs.
+
+Godot
+- Check `project.godot`, use of GDScript vs C++ modules, GLES3 vs GLES2 settings.
+- Godot often ports easier but watch for C++ modules or platform-specific addons.
+
+Custom C++ Engine
+- Check for DirectX, Win32, or platform-specific includes; dependency list for third-party libraries.
+- Non-portable system calls or use of proprietary middleware increases difficulty.
+
+Testing strategy
+
+- Unit tests for each detector using synthetic repositories.
+- Integration tests that run full analysis pipeline on a small set of known sample games (open-source projects across engines) and verify expected difficulty ranges.
+- End-to-end tests for API and UI flows.
+
+Security, privacy, and licensing notes
+
+- For repo analysis, require explicit OAuth consent; do not store user tokens long-term.
+- Keep a clear privacy policy: uploaded artifacts may contain sensitive code — offer auto-delete and user-controlled retention settings.
+- Flag licensed or proprietary SDKs in reports but do not provide copies.
+
+Milestones & timeline (rough)
+
+Week 0 (planning): finalize criteria and detectors (this file).
+Weeks 1-2 (MVP backend + detectors): scaffold backend, simple engine detectors, queue, and worker that can run repo scans for Unity & Godot.
+Weeks 2-4 (UI + API): build React UI, search, basic game detail pages, and link to analysis results.
+Weeks 4-6 (improvements + testing): add more detectors (Unreal, C++ heuristics), unit/integration tests, and sample dataset for benchmarking.
+Week 6+ (polish & deploy): CI, Docker images, deploy to a cloud provider, add PDF report generation and auth for private repos.
+
+MVP Definition (minimum to launch internally)
+
+- Web UI to submit public GitHub repo and see a score + breakdown.
+- Automated detection for Unity and Godot projects with at least 6 detectors providing meaningful evidence.
+- Score explanation and basic remediation suggestions.
+- Storage of analyses in a DB and a searchable results page.
+
+Deliverables
+
+- Source repo for frontend and backend.
+- Dockerized worker images for analyzers.
+- `build.txt` (this file) and `README.md` describing how to run locally.
+- Sample dataset of 5–10 open-source game repos used for calibration and tests.
+
+Next steps (immediate)
+
+1. Kick off the project TODO (already created).
+2. Draft the exact detector implementations and evidence extraction rules for each criterion.
+3. Create a small calibration dataset of 6 open-source games (2 Unity, 2 Godot, 2 Unreal/custom) and define expected scores for tuning.
+4. Scaffold backend + worker and a minimal UI to submit URL and view results.
+
+Notes on extendability
+
+- Future: add machine-learning model that learns from labeled porting efforts to refine weights and suggestions.
+- Future: add CI integration so a repo can get automatic portability checks on PRs.
+
+Contact & ownership
+
+- Owner: product/engineering lead (to be assigned).
+- This file is the single-source plan for the MVP; update as detectors are added or weights change.
+
+Porting Tools, Workflows, and Example Scripts
+
+Purpose
+
+- Provide practical, actionable steps and tool recommendations for porting games to mobile.
+- Include example editor scripts, automation commands, shader and texture conversion commands, and small code snippets developers can reuse.
+
+Recommended tools & libraries
+
+- Vulkan SDK (LunarG): install to compile and run Vulkan apps; use `vulkaninfo` to verify device support.
+- SPIRV-Tools, `glslangValidator`, `spirv-cross`, `dxc`: shader compilation and cross-compilation.
+- `astcenc`, `PVRTexTool`, `CompressonatorCLI`: texture compression for ASTC/ETC2/PVRTC.
+- Unity Editor (batchmode) and Editor scripting (C#) for automated builds and player settings.
+- Unreal AutomationTool (UAT) / RunUAT / Editor scripting for automated builds.
+- Godot CLI export templates and headless export for automation.
+- `bgfx`, `SDL2`, `GLFW`: cross-platform rendering and input abstractions useful for custom engines.
+- CMake, Gradle: cross-platform build orchestration.
+- `clang-tidy`, `cppcheck`, and dependency scanners for C++ projects.
+
+Quick recipes (engine-specific)
+
+Unity — switch Android to Vulkan (high-level)
+- Verify target device support: install Vulkan SDK and run `vulkaninfo` on test devices.
+- In the Editor: Player Settings → Other Settings → Graphics APIs (Android) → add `Vulkan` and make it the first entry; remove legacy OpenGLES2 if needed.
+- Update shaders: test and convert desktop-only HLSL shaders to mobile-friendly variants or Shader Graph.
+- Automate with an Editor script:
+
+using UnityEditor;
+using UnityEngine.Rendering;
+using System.Collections.Generic;
+using UnityEngine;
+
+public static class VulkanUtility
+{
+    [MenuItem("Porting/Configure Vulkan for Android")]
+    public static void ConfigureVulkan()
+    {
+        PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, false);
+        GraphicsDeviceType[] apis = new[] { GraphicsDeviceType.Vulkan, GraphicsDeviceType.OpenGLES3 };
+        PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, apis);
+        Debug.Log("Set Vulkan as primary Graphics API for Android.");
+    }
+}
+
+- Batch build command (PowerShell/Windows):
+
+"C:\\Program Files\\Unity\\Hub\\Editor\\2021.3.0f1\\Editor\\Unity.exe" -batchmode -quit -projectPath "C:\\repo\\MyGame" -executeMethod BuildScript.PerformAndroidBuild -logFile build.log
+
+- Example BuildScript (C#):
+
+using UnityEditor;
+using UnityEngine;
+
+public class BuildScript {
+    public static void PerformAndroidBuild() {
+        string[] scenes = { "Assets/Scenes/Main.unity" };
+        BuildPlayerOptions opts = new BuildPlayerOptions {
+            scenes = scenes,
+            locationPathName = "Builds/Android/MyGame.apk",
+            target = BuildTarget.Android,
+            options = BuildOptions.None
+        };
+        BuildPipeline.BuildPlayer(opts);
+    }
+}
+
+Unity — input remap to touch (snippet)
+- Replace keyboard-only logic with touch-aware input handlers:
+
+if (Input.touchCount > 0) {
+    Touch t = Input.GetTouch(0);
+    if (t.phase == TouchPhase.Began) {
+        // convert touch position to game action
+    }
+} else if (Input.GetMouseButtonDown(0)) {
+    // editor testing fallback
+}
+
+Unreal — enable Vulkan & automated Android builds (recipe)
+- In the Editor: Project Settings → Platforms → Android → enable support for Vulkan (check 'Support Vulkan').
+- Automated build via UAT (example):
+
+RunUAT.bat BuildCookRun -project="C:\\repo\\MyProject.uproject" -noP4 -platform=Android -clientconfig=Development -cook -allmaps -build -stage -pak -archive -archivedirectory="C:\\builds"
+
+Godot — use Vulkan (Godot 4) and export (recipe)
+- Godot 4 targets Vulkan by default. For Godot 3 prefer GLES3 for better visual fidelity when device supports it.
+- Export via CLI:
+
+godot --export "Android" build/MyGame.apk
+
+Custom C++ Engine — migration tips
+- Replace platform-specific threading with `std::thread` and modern C++ concurrency primitives (mutex/condition_variable).
+- Abstract rendering backend behind a renderer interface; use `bgfx` or write a Vulkan backend.
+- Example: spawn a worker thread:
+
+#include <thread>
+#include <iostream>
+
+void worker() { /* background work */ }
+
+int main() {
+    std::thread t(worker);
+    t.join();
+    return 0;
+}
+
+Shader workflows
+- Compile GLSL/HLSL to SPIR-V:
+
+glslangValidator -V shader.vert -o shader.vert.spv
+dxc -T vs_6_0 -E main -spirv -Fo shader.vert.spv shader.vert.hlsl
+
+- Cross-compile SPIR-V to target GLSL or MSL using `spirv-cross`.
+- Use Shader Graph (Unity) or rewrite shaders for mobile-friendly pipelines (avoid heavy branching, dependent texture reads, compute shaders when possible).
+
+Texture compression & assets
+- Use `astcenc` for ASTC:
+
+astcenc -c input.png output.astc 8x8 -medium
+
+- Use `CompressonatorCLI` or `PVRTexToolCLI` for batch conversions.
+- In Unity, set platform overrides on textures (Inspector → Platform Settings → Android → Compression).
+
+Repo scanning helper scripts (examples)
+- Python: scan for native libraries and large textures
+
+import os
+
+native_exts = {'.so', '.dll', '.dylib'}
+for root, _, files in os.walk('repo'):
+    for f in files:
+        ext = os.path.splitext(f)[1].lower()
+        if ext in native_exts:
+            print('native library:', os.path.join(root,f))
+        if ext in {'.png','.jpg','.tga'}:
+            size_mb = os.path.getsize(os.path.join(root,f)) / (1024*1024)
+            if size_mb > 5:
+                print('large texture:', os.path.join(root,f), f"{size_mb:.1f}MB")
+
+Shader & binary evidence extraction
+- Detector rule examples to include in analyzers:
+  - Count shaders and tag ones using compute or API-specific includes.
+  - Flag `.so/.dll` files under `Assets/Plugins` (Unity) or `Binaries/` (Unreal).
+  - Flag usage of `#include <d3d11.h>` or `ID3D11Device` as DirectX usage.
+
+Remediation recipes (templates)
+- Native plugin detected:
+  1. Identify plugin functions and dependencies.
+  2. Search vendor for mobile-supported builds.
+  3. If none available, replace with cross-platform libraries or move functionality server-side.
+  4. Add platform abstraction layer and provide stubs for unsupported platforms.
+
+- HDRP/HDR-only rendering:
+  1. Evaluate visual feature requirements.
+  2. Migrate to URP or mobile-optimized render pipeline.
+  3. Convert/post-process shaders and lighting to mobile-friendly equivalents.
+
+- Large textures:
+  1. Batch compress to ASTC / ETC2 with GPU-friendly formats.
+  2. Add mipmaps and implement streaming/L0D.
+  3. Replace EXR/other high-precision textures with compressed/normalized variants.
+
+CI automation examples
+- GitHub Actions job to run Unity batch build (sketch):
+
+jobs:
+  build-android:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v3
+      - name: Unity - Build Android
+        run: |
+          'C:\\Program Files\\Unity\\Hub\\Editor\\2021.3.0f1\\Editor\\Unity.exe' -batchmode -quit -projectPath "%GITHUB_WORKSPACE%" -executeMethod BuildScript.PerformAndroidBuild -logFile build.log
+
+Testing & validation
+- Provide a set of smoke tests that run on a matrix of Android emulator/device profiles.
+- Use automated profiling runs to catch memory or GPU bottlenecks early.
+
+How to include these in the analyzer/report
+- Each remediation recipe should be surfaced as a prioritized suggestion with estimated effort: e.g., `Small` (1–3 days), `Medium` (1–2 weeks), `Large` (multiple weeks).
+- For lower-confidence detections, include a follow-up question that asks the developer to confirm specifics and offer targeted code snippets based on their answers.
+
+Example follow-up questions to raise confidence
+- "Does the project include native plugins (.so/.dll/.dylib)?"
+- "Are you using HDRP (Unity) or high-end materials (Unreal)?"
+- "Do you need feature parity on mobile (same visuals, same controls)?"
+
+Resources & links
+- Vulkan SDK (LunarG), SPIRV-Tools, SPIRV-Cross, astcenc, Compressonator, Unity docs (Editor scripting & PlayerSettings), Unreal docs (UAT & packaging), Godot docs (export templates).
+
+END OF BUILD PLAN
